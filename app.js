@@ -9,6 +9,8 @@
 
   const STORAGE_KEY = 'pautaSessao.v1';
   const LABELS_KEY = 'pautaSessao.relatores.v1';
+  const GUIDE_KEY = 'pautaSessao.guia.v1';
+  const GUIDE_CLASSES = ['is-guide-active', 'is-guide-next', 'is-guide-upcoming'];
   const DEFAULT_OBS = 'Sem divergência lançada até às 15h00.';
   const LIBS = {
     xlsx: 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
@@ -305,6 +307,11 @@
   let pending = null;   // sessão recém-importada aguardando confirmação
   let relatorLabels = loadJSON(LABELS_KEY) || {};
   let saveTimer = null;
+  let guideEnabled = loadJSON(GUIDE_KEY) !== false; // ativo por padrão
+  let guideCursor = 0;
+  let guideFields = [];   // cache ordenado dos textareas da sessão renderizada
+  let guideMarked = [];   // até 3 nós estilizados atualmente (limpeza O(1))
+  let guideRafId = null;  // controle de cancelamento do rAF pendente em focusout
 
   const els = {
     fileInput: $('#fileInput'),
@@ -314,6 +321,8 @@
     stageEditor: $('#stageEditor'),
     title: $('#sessionTitle'),
     cards: $('#cards'),
+    guideBar: $('#guideBar'),
+    guideToggle: $('#guideToggle'),
     status: $('#saveStatus'),
     toast: $('#toast'),
     btnImport: $('#btnImport'),
@@ -548,11 +557,104 @@
     ta.style.height = ta.scrollHeight + 2 + 'px';
   }
 
+  /* ---------- Guia visual sequencial ---------- */
+  function clearFieldGuide() {
+    for (let i = 0; i < guideMarked.length; i++) {
+      guideMarked[i].classList.remove(...GUIDE_CLASSES);
+    }
+    guideMarked.length = 0;
+  }
+
+  function markField(el, cls) {
+    if (!el) return;
+    el.classList.add(cls);
+    guideMarked.push(el);
+  }
+
+  function syncGuideUI() {
+    if (!els.guideBar || !els.guideToggle) return;
+    els.guideBar.classList.toggle('is-paused', !guideEnabled);
+    els.guideToggle.setAttribute('aria-pressed', String(guideEnabled));
+  }
+
+  /* Retomada híbrida para sessões salvas:
+     - Havendo Decisão vazia antes do último campo preenchido (inversão de pauta / lacuna),
+       retoma nessa primeira Decisão pendente;
+     - Em preenchimento linear (mesmo pulando OBS. opcionais), retoma após o último preenchido. */
+  function computeInitialCursor(fields) {
+    let firstEmptyDesfecho = -1;
+    let lastFilled = -1;
+    for (let i = 0; i < fields.length; i++) {
+      const el = fields[i];
+      const filled = el.value.trim().length > 0;
+      if (filled) lastFilled = i;
+      if (!filled && firstEmptyDesfecho === -1 && el.dataset.field === 'desfecho') {
+        firstEmptyDesfecho = i;
+      }
+    }
+    if (lastFilled === -1) return 0;
+    if (firstEmptyDesfecho !== -1 && firstEmptyDesfecho < lastFilled) {
+      return firstEmptyDesfecho;
+    }
+    return lastFilled + 1;
+  }
+
+  function getFocusedGuideField() {
+    const active = document.activeElement;
+    return (active && els.cards.contains(active) && active.matches?.('textarea[data-field]'))
+      ? active
+      : null;
+  }
+
+  function applyFieldGuide(activeEl = null) {
+    clearFieldGuide();
+    if (!guideEnabled || !state || !guideFields.length) return;
+
+    const activeIdx = activeEl ? guideFields.indexOf(activeEl) : -1;
+
+    // Em digitação/foco: campo atual pulsa; +1 verde (próximo); +2 creme tracejado (a seguir)
+    if (activeIdx >= 0) {
+      markField(guideFields[activeIdx], 'is-guide-active');
+      markField(guideFields[activeIdx + 1], 'is-guide-next');
+      markField(guideFields[activeIdx + 2], 'is-guide-upcoming');
+      return;
+    }
+
+    // Em espera (antes de iniciar ou fora de foco): próximo fica verde; seguinte fica creme
+    const nextIdx = Math.max(0, guideCursor);
+    markField(guideFields[nextIdx], 'is-guide-next');
+    markField(guideFields[nextIdx + 1], 'is-guide-upcoming');
+  }
+
+  function initFieldGuide() {
+    if (guideRafId !== null) {
+      cancelAnimationFrame(guideRafId);
+      guideRafId = null;
+    }
+    clearFieldGuide();
+    guideFields = Array.from(els.cards.querySelectorAll('textarea[data-field]'));
+    guideCursor = computeInitialCursor(guideFields);
+    syncGuideUI();
+    applyFieldGuide(null);
+  }
+
+  /* Limpa estado, referências DOM e rAF pendente ao desmontar a sessão */
+  function teardownFieldGuide() {
+    if (guideRafId !== null) {
+      cancelAnimationFrame(guideRafId);
+      guideRafId = null;
+    }
+    clearFieldGuide();
+    guideFields = [];
+    guideCursor = 0;
+  }
+
   function renderEditor() {
     els.title.textContent = state.title;
     els.cards.innerHTML = state.items.map(cardHTML).join('');
     showStage('editor');
     els.cards.querySelectorAll('textarea').forEach(autosize);
+    initFieldGuide();
     setStatus('ok', state.updatedAt ? 'Salvo às ' + hhmm(new Date(state.updatedAt)) : 'Salvo neste navegador');
   }
 
@@ -598,6 +700,44 @@
       if (b.dataset.relator === name) b.textContent = next + ':';
     });
   });
+
+  /* Impede perda prematura de foco no mousedown do botão "Usar padrão", eliminando piscada */
+  els.cards.addEventListener('mousedown', e => {
+    if (e.target.closest('.obs-default')) e.preventDefault();
+  });
+
+  els.cards.addEventListener('focusin', e => {
+    if (!e.target.matches?.('textarea[data-field]')) return;
+    if (guideRafId !== null) {
+      cancelAnimationFrame(guideRafId);
+      guideRafId = null;
+    }
+    const idx = guideFields.indexOf(e.target);
+    if (idx >= 0) guideCursor = idx;
+    applyFieldGuide(e.target);
+  });
+
+  els.cards.addEventListener('focusout', e => {
+    if (!e.target.matches?.('textarea[data-field]')) return;
+    const idx = guideFields.indexOf(e.target);
+    if (idx >= 0) {
+      guideCursor = e.target.value.trim() ? idx + 1 : idx;
+    }
+    if (guideRafId !== null) cancelAnimationFrame(guideRafId);
+    guideRafId = requestAnimationFrame(() => {
+      guideRafId = null;
+      applyFieldGuide(getFocusedGuideField());
+    });
+  });
+
+  if (els.guideToggle) {
+    els.guideToggle.addEventListener('click', () => {
+      guideEnabled = !guideEnabled;
+      try { localStorage.setItem(GUIDE_KEY, JSON.stringify(guideEnabled)); } catch { /* ignora */ }
+      syncGuideUI();
+      applyFieldGuide(getFocusedGuideField());
+    });
+  }
 
   els.title.addEventListener('input', () => {
     state.title = els.title.textContent.replace(/\s+/g, ' ').trim();
@@ -675,6 +815,7 @@
     state = null;
     pending = null;
     try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignora */ }
+    teardownFieldGuide();
     els.panel.hidden = true;
     els.cards.innerHTML = '';
     showStage('upload');

@@ -11,7 +11,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="image/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="image/android-chrome-192x192.png">
   <meta name="theme-color" content="#1f6feb">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=1.1">
 </head>
 <body>
 
@@ -64,6 +64,30 @@
 
     <!-- ===== ETAPA 2: layout otimizado ===== -->
     <section id="stageEditor" class="stage" hidden>
+      <div class="guide-bar" id="guideBar" role="group" aria-label="Guia visual de preenchimento">
+        <div class="guide-bar__legend">
+          <span class="guide-bar__item">
+            <span class="guide-swatch guide-swatch--active" aria-hidden="true"></span>Em digitação
+          </span>
+          <span class="guide-bar__item">
+            <span class="guide-swatch guide-swatch--next" aria-hidden="true"></span>Próximo campo
+          </span>
+          <span class="guide-bar__item">
+            <span class="guide-swatch guide-swatch--upcoming" aria-hidden="true"></span>A seguir
+          </span>
+        </div>
+        <button
+          type="button"
+          class="guide-toggle"
+          id="guideToggle"
+          aria-pressed="true"
+          title="Ativar ou desativar os destaques de preenchimento"
+        >
+          <span class="guide-toggle__track" aria-hidden="true"></span>
+          <span>Guia de preenchimento</span>
+        </button>
+      </div>
+
       <article class="sheet" id="sheet">
         <h1 class="sheet__title" id="sessionTitle" contenteditable="true" spellcheck="false" title="Clique para editar o título"></h1>
         <div id="cards"></div>
@@ -74,6 +98,6 @@
   <input type="file" id="fileInput" accept=".docx,.xlsx,.xls,.ods,.csv" hidden>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="app.js" defer></script>
+  <script src="app.js?v=1.1" defer></script>
 </body>
 </html>
