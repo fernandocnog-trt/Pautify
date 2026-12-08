@@ -19,6 +19,8 @@
   const EXPORT_HEADERS = ['ORDEM', 'PAUTA', 'RELATOR', 'PROCESSO', 'ADVOGADO', 'MODALIDADE', 'PARTE', 'DECISÃO E OBSERVAÇÕES', 'OBS.'];
   const MOD_NAMES = { V: 'Virtual', P: 'Presencial' };
   const COLUMN_NAMES = { ordem: 'Ordem', pauta: 'Pauta', relator: 'Relator', processo: 'Processo', advogado: 'Advogado', modalidade: 'Modalidade', parte: 'Parte' };
+  const MAX_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MB
+  const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
   /* ---------------------------------------------------------
      Funções puras (interpretação da tabela)
@@ -215,7 +217,133 @@
     return kept;
   }
 
-  const api = { norm, headerKey, findHeader, fmtOrdem, fmtPauta, pairUp, normMod, splitMods, assignMods, partyDensity, migrate, rowsToSession, mergePrevious };
+  /* Próxima ordem crescente ("12º" → "13º"), imune a valores não numéricos */
+  function nextOrdem(items) {
+    const nums = (items || [])
+      .map(it => parseInt(String(it.ordem || '').replace(/[^\d]/g, ''), 10))
+      .filter(n => Number.isFinite(n) && n > 0);
+    const max = nums.length ? Math.max(...nums) : (items ? items.length : 0);
+    return (max + 1) + 'º';
+  }
+
+  /* Alternância determinística da modalidade: V ↔ P (vazio/desconhecido → V) */
+  function nextModality(current) {
+    return normMod(current) === 'V' ? 'P' : 'V';
+  }
+
+  /* Valida e constrói item manual mantendo a lógica pura testável em Node */
+  function validateManualItem(draft, existingItems = []) {
+    const processo = oneLine(draft.processo);
+    if (!processo) {
+      return { ok: false, field: 'processo', error: 'Informe o número do processo.' };
+    }
+
+    const ordem = fmtOrdem(draft.ordem) || nextOrdem(existingItems);
+    const dupOrdem = existingItems.some(it => norm(it.ordem) && norm(it.ordem) === norm(ordem));
+    if (dupOrdem) {
+      return {
+        ok: false,
+        field: 'ordem',
+        error: `A ordem ${ordem} já existe na pauta. Informe outra ou deixe o campo em branco para usar ${nextOrdem(existingItems)}.`
+      };
+    }
+
+    const rawPartes = Array.isArray(draft.partes) ? draft.partes : [];
+    const filled = rawPartes
+      .map((p, idx) => ({
+        idx,
+        modalidade: normMod(p.modalidade) || 'V',
+        advogado: oneLine(p.advogado),
+        parte: oneLine(p.parte)
+      }))
+      .filter(p => p.advogado || p.parte);
+
+    if (!filled.length) {
+      return { ok: false, field: 'advogado', rowIndex: 0, error: 'Informe ao menos um advogado para a sustentação.' };
+    }
+    const missingAdv = filled.find(p => !p.advogado);
+    if (missingAdv) {
+      return { ok: false, field: 'advogado', rowIndex: missingAdv.idx, error: 'Informe o nome do advogado em todas as linhas preenchidas.' };
+    }
+
+    const duplicateProcesso = existingItems.some(it => norm(it.processo) && norm(it.processo) === norm(processo));
+    const item = {
+      id: 'm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+      ordem,
+      pauta: fmtPauta(draft.pauta),
+      relator: oneLine(draft.relator),
+      processo,
+      partes: filled.map(({ modalidade, advogado, parte }) => ({ modalidade, advogado, parte })),
+      desfecho: '',
+      obs: '',
+      manual: true
+    };
+
+    return { ok: true, item, duplicateProcesso };
+  }
+
+  /* Envelope portável versionado para backup (.json) */
+  function createBackupPayload(session, labels, guideOn) {
+    return {
+      app: 'pautaSessao',
+      backupVersion: 1,
+      exportedAt: new Date().toISOString(),
+      session,
+      relatorLabels: labels || {},
+      guideEnabled: guideOn !== false
+    };
+  }
+
+  /* Valida, sanitiza e migra um backup .json restaurado */
+  function parseBackupPayload(raw) {
+    if (!raw || typeof raw !== 'object') {
+      throw new Error('Arquivo de backup inválido ou corrompido.');
+    }
+    const isEnvelope = raw.app === 'pautaSessao' && raw.session && typeof raw.session === 'object';
+    const src = isEnvelope ? raw.session : raw;
+
+    if (!Array.isArray(src.items) || !src.items.length) {
+      throw new Error('O arquivo selecionado não contém uma sessão válida com processos.');
+    }
+
+    const session = migrate({
+      version: 1,
+      title: oneLine(src.title) || 'Sessão restaurada',
+      sourceName: src.sourceName || 'Backup (.json)',
+      importedAt: src.importedAt || new Date().toISOString(),
+      updatedAt: src.updatedAt || raw.exportedAt || new Date().toISOString(),
+      items: src.items.map((it, idx) => ({
+        id: it.id || ('i' + idx + '-' + Date.now().toString(36)),
+        ordem: fmtOrdem(it.ordem || String(idx + 1)),
+        pauta: fmtPauta(it.pauta || ''),
+        relator: oneLine(it.relator || ''),
+        processo: oneLine(it.processo || ''),
+        partes: Array.isArray(it.partes)
+          ? it.partes.map(p => ({
+              parte: oneLine(p.parte || ''),
+              advogado: oneLine(p.advogado || ''),
+              modalidade: normMod(p.modalidade || '')
+            }))
+          : [],
+        ...('modalidade' in it ? { modalidade: it.modalidade } : {}),
+        desfecho: String(it.desfecho ?? ''),
+        obs: String(it.obs ?? ''),
+        ...(it.manual ? { manual: true } : {})
+      }))
+    });
+
+    return {
+      session,
+      relatorLabels: isEnvelope && raw.relatorLabels && typeof raw.relatorLabels === 'object' ? raw.relatorLabels : null,
+      guideEnabled: isEnvelope && typeof raw.guideEnabled === 'boolean' ? raw.guideEnabled : null
+    };
+  }
+
+  const api = {
+    norm, headerKey, findHeader, fmtOrdem, fmtPauta, pairUp, normMod, splitMods,
+    assignMods, partyDensity, migrate, rowsToSession, mergePrevious,
+    nextOrdem, nextModality, validateManualItem, createBackupPayload, parseBackupPayload
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof document === 'undefined') return; // execução em Node (testes)
 
@@ -330,8 +458,32 @@
     btnExport: $('#btnExport'),
     btnReset: $('#btnReset'),
     step1: $('#step1'),
-    step2: $('#step2')
+    step2: $('#step2'),
+    btnBackup: $('#btnBackup'),
+    backupInput: $('#backupInput'),
+    modalBackup: $('#modalBackup'),
+    backupSummary: $('#backupSummary'),
+    btnDownloadBackup: $('#btnDownloadBackup'),
+    backupDropzone: $('#backupDropzone'),
+    backupError: $('#backupError'),
+    btnAddProcess: $('#btnAddProcess'),
+    modalAddProcess: $('#modalAddProcess'),
+    addProcessForm: $('#addProcessForm'),
+    addOrdem: $('#addOrdem'),
+    addPauta: $('#addPauta'),
+    addProcesso: $('#addProcesso'),
+    addRelator: $('#addRelator'),
+    relatoresList: $('#relatoresList'),
+    addPartiesList: $('#addPartiesList'),
+    btnAddPartyRow: $('#btnAddPartyRow'),
+    addProcessError: $('#addProcessError')
   };
+
+  const BG_LANDMARKS = [
+    document.querySelector('header.toolbar'),
+    document.querySelector('nav.stepper'),
+    document.querySelector('main')
+  ].filter(Boolean);
 
   function hhmm(d = new Date()) {
     return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -514,22 +666,46 @@
   function cardHTML(it) {
     const partes = it.partes.length ? it.partes : [{ parte: '', advogado: '', modalidade: '' }];
     // Uma linha por sustentação: [V|P] Nome do advogado (condição da parte)
-    const partesHTML = partes.map(p => {
+    const partesHTML = partes.map((p, idx) => {
       const mod = p.modalidade || '';
+      const modDesc = MOD_NAMES[mod] || (mod ? 'Modalidade: ' + mod : 'Modalidade não informada');
       return `
             <li class="party">
-              <span class="mod-tag${mod ? '' : ' mod-tag--empty'}" title="${esc(MOD_NAMES[mod] || (mod ? 'Modalidade: ' + mod : 'Modalidade não informada'))}">${esc(mod || '?')}</span>
+              <button
+                type="button"
+                class="mod-tag${mod ? '' : ' mod-tag--empty'}"
+                data-act="toggle-mod"
+                data-party-idx="${idx}"
+                title="${esc(modDesc)} — clique para alternar V / P"
+                aria-label="${esc(modDesc)}. Clique para alternar entre Virtual e Presencial"
+              >${esc(mod || '?')}</button>
               <span class="party__text"><span class="party__name">${esc(p.advogado) || '—'}</span>${p.parte ? ` <span class="party__role">(${esc(p.parte)})</span>` : ''}</span>
             </li>`;
     }).join('');
 
+    const manualTools = it.manual
+      ? `<div class="card__manual-tools">
+           <span class="manual-badge" title="Processo incluído manualmente">Manual</span>
+           <button type="button" class="card-remove" data-act="remove-card" title="Excluir processo manual" aria-label="Excluir processo ${esc(it.ordem)} (${esc(it.processo)})">
+             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+           </button>
+         </div>`
+      : '';
+
+    const relatorHTML = it.relator
+      ? `<button type="button" class="label-toggle" data-relator="${esc(it.relator)}" title="Clique para alternar Relator / Relatora">${relatorLabel(it.relator)}:</button>${esc(it.relator)}`
+      : '<b>RELATOR:</b>—';
+
     return `
-    <section class="card" data-id="${esc(it.id)}">
+    <section class="card${it.manual ? ' card--manual' : ''}" data-id="${esc(it.id)}">
       <div class="card__top">
         <div class="card__meta">
-          <div class="ordem-box"><span class="ordem">${esc(it.ordem)}</span><span class="pauta">PAUTA: ${esc(it.pauta)}</span></div>
+          <div class="card__meta-head">
+            <div class="ordem-box"><span class="ordem">${esc(it.ordem)}</span>${it.pauta ? `<span class="pauta">PAUTA: ${esc(it.pauta)}</span>` : ''}</div>
+            ${manualTools}
+          </div>
           <div class="meta-row"><b>PROCESSO:</b>${esc(it.processo)}</div>
-          <div class="meta-row"><button type="button" class="label-toggle" data-relator="${esc(it.relator)}" title="Clique para alternar Relator / Relatora">${relatorLabel(it.relator)}:</button>${esc(it.relator)}</div>
+          <div class="meta-row">${relatorHTML}</div>
         </div>
         <div class="card__parties" data-density="${partyDensity(partes)}">
           <h3 class="bar">PARTES E PROCURADORES</h3>
@@ -638,6 +814,15 @@
     applyFieldGuide(null);
   }
 
+  /* Atualiza cache do guia sem reter nós DOM removidos */
+  function refreshFieldGuide(clampCursor = false) {
+    guideFields = Array.from(els.cards.querySelectorAll('textarea[data-field]'));
+    if (clampCursor) {
+      guideCursor = Math.min(guideCursor, Math.max(0, guideFields.length - 1));
+    }
+    applyFieldGuide(getFocusedGuideField());
+  }
+
   /* Limpa estado, referências DOM e rAF pendente ao desmontar a sessão */
   function teardownFieldGuide() {
     if (guideRafId !== null) {
@@ -690,9 +875,32 @@
       ta.focus();
       return;
     }
+
+    const modBtn = e.target.closest('[data-act="toggle-mod"]');
+    if (modBtn) {
+      const card = modBtn.closest('.card');
+      const partyIdx = parseInt(modBtn.dataset.partyIdx, 10);
+      if (card && Number.isFinite(partyIdx)) {
+        sessionStore.togglePartyModality(card.dataset.id, partyIdx, modBtn);
+      }
+      return;
+    }
+
+    const rmBtn = e.target.closest('[data-act="remove-card"]');
+    if (rmBtn) {
+      const card = rmBtn.closest('.card');
+      const it = card && state?.items.find(x => x.id === card.dataset.id);
+      if (it && it.manual) {
+        const ok = window.confirm(`Excluir o processo manual ${it.ordem} (${it.processo})?`);
+        if (ok) sessionStore.removeManualItem(it.id);
+      }
+      return;
+    }
+
     const btn = e.target.closest('.label-toggle');
     if (!btn) return;
     const name = btn.dataset.relator;
+    if (!name) return;
     const next = relatorLabel(name) === 'RELATOR' ? 'RELATORA' : 'RELATOR';
     relatorLabels[name] = next;
     try { localStorage.setItem(LABELS_KEY, JSON.stringify(relatorLabels)); } catch { /* ignora */ }
@@ -807,11 +1015,307 @@
     }
   }
 
+  /* ---------- Fachada centralizada de mutação da sessão ---------- */
+  const sessionStore = {
+    addManualItem(item) {
+      if (!state) return null;
+      state.items.push(item);
+      els.cards.insertAdjacentHTML('beforeend', cardHTML(item));
+      const newCard = els.cards.lastElementChild;
+      newCard.querySelectorAll('textarea').forEach(autosize);
+      refreshFieldGuide();
+      saveNow();
+      return newCard;
+    },
+
+    removeManualItem(itemId) {
+      if (!state) return false;
+      const idx = state.items.findIndex(it => it.id === itemId && it.manual);
+      if (idx === -1) return false;
+      const [removed] = state.items.splice(idx, 1);
+      // Limpa referências do guia ANTES de remover o nó para evitar detached DOM
+      clearFieldGuide();
+      const cardEl = els.cards.querySelector(`.card[data-id="${CSS.escape(itemId)}"]`);
+      if (cardEl) cardEl.remove();
+      refreshFieldGuide(true);
+      saveNow();
+      toast(`Processo ${removed.ordem} removido.`);
+      return true;
+    },
+
+    togglePartyModality(itemId, partyIdx, btnEl) {
+      if (!state) return;
+      const item = state.items.find(it => it.id === itemId);
+      if (!item) return;
+      if (!item.partes[partyIdx]) {
+        item.partes[partyIdx] = { parte: '', advogado: '', modalidade: '' };
+      }
+      const next = nextModality(item.partes[partyIdx].modalidade);
+      item.partes[partyIdx].modalidade = next;
+      if (btnEl) {
+        const desc = MOD_NAMES[next] || next;
+        btnEl.textContent = next;
+        btnEl.classList.remove('mod-tag--empty');
+        btnEl.title = `${desc} — clique para alternar V / P`;
+        btnEl.setAttribute('aria-label', `${desc}. Clique para alternar entre Virtual e Presencial`);
+      }
+      scheduleSave();
+    },
+
+    restoreFromBackup(restored) {
+      if (restored.relatorLabels) {
+        relatorLabels = { ...relatorLabels, ...restored.relatorLabels };
+        try { localStorage.setItem(LABELS_KEY, JSON.stringify(relatorLabels)); } catch { /* ignora */ }
+      }
+      if (restored.guideEnabled !== null) {
+        guideEnabled = restored.guideEnabled;
+        try { localStorage.setItem(GUIDE_KEY, JSON.stringify(guideEnabled)); } catch { /* ignora */ }
+      }
+      state = restored.session;
+      pending = null;
+      els.panel.hidden = true;
+      renderEditor();
+      saveNow();
+    }
+  };
+
+  /* ---------- Modais translúcidos com Focus Trap e isolamento de fundo ---------- */
+  let activeModal = null;
+  let lastFocusBeforeModal = null;
+
+  function setBackgroundInert(flag) {
+    BG_LANDMARKS.forEach(el => {
+      el.inert = flag;
+      if (flag) el.setAttribute('aria-hidden', 'true');
+      else el.removeAttribute('aria-hidden');
+    });
+  }
+
+  function getModalFocusables(modalEl) {
+    return Array.from(modalEl.querySelectorAll(FOCUSABLE_SELECTOR))
+      .filter(el => el.offsetParent !== null);
+  }
+
+  function trapModalTab(e) {
+    if (!activeModal || e.key !== 'Tab') return;
+    const focusables = getModalFocusables(activeModal);
+    if (!focusables.length) {
+      e.preventDefault();
+      activeModal.querySelector('.modal')?.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const current = document.activeElement;
+
+    if (e.shiftKey) {
+      if (current === first || !activeModal.contains(current)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (current === last || !activeModal.contains(current)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function openModal(modalEl, focusTarget) {
+    if (!modalEl) return;
+    if (activeModal && activeModal !== modalEl) closeModal(activeModal, false);
+    lastFocusBeforeModal = document.activeElement;
+    activeModal = modalEl;
+    modalEl.hidden = false;
+    document.body.classList.add('has-modal');
+    setBackgroundInert(true);
+
+    const target = (focusTarget && !focusTarget.disabled)
+      ? focusTarget
+      : (getModalFocusables(modalEl)[0] || modalEl.querySelector('.modal'));
+    if (target) requestAnimationFrame(() => target.focus());
+  }
+
+  function closeModal(modalEl = activeModal, restoreFocus = true) {
+    if (!modalEl || modalEl.hidden) return;
+    modalEl.hidden = true;
+    if (activeModal === modalEl) activeModal = null;
+    if (!activeModal) {
+      document.body.classList.remove('has-modal');
+      setBackgroundInert(false);
+    }
+    if (restoreFocus && lastFocusBeforeModal?.isConnected && typeof lastFocusBeforeModal.focus === 'function') {
+      lastFocusBeforeModal.focus();
+    }
+    lastFocusBeforeModal = null;
+  }
+
+  [els.modalBackup, els.modalAddProcess].forEach(modal => {
+    if (!modal) return;
+    modal.addEventListener('click', e => {
+      if (e.target === modal || e.target.closest('[data-close-modal]')) closeModal(modal);
+    });
+  });
+
+  /* ---------- Backup e Restauração (.json) ---------- */
+  function openBackupModal() {
+    els.backupError.hidden = true;
+    els.backupError.textContent = '';
+
+    if (state) {
+      const total = state.items.length;
+      const done = state.items.filter(it => it.desfecho.trim()).length;
+      els.backupSummary.innerHTML = `<strong>${esc(state.title)}</strong><br>${total} processo(s) · ${done}/${total} desfecho(s) preenchido(s)`;
+      els.btnDownloadBackup.disabled = false;
+    } else {
+      els.backupSummary.textContent = 'Nenhuma sessão aberta neste navegador. Você pode restaurar um backup abaixo.';
+      els.btnDownloadBackup.disabled = true;
+    }
+
+    openModal(els.modalBackup, state ? els.btnDownloadBackup : els.backupDropzone);
+  }
+
+  function downloadBackup() {
+    if (!state) return;
+    saveNow();
+    const payload = createBackupPayload(state, relatorLabels, guideEnabled);
+    const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `backup_${slug(state.title)}_${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast('Backup (.json) baixado com sucesso.');
+  }
+
+  async function handleBackupFile(file) {
+    if (!file) return;
+    els.backupError.hidden = true;
+    els.backupError.textContent = '';
+    try {
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (['docx', 'doc', 'xlsx', 'xls', 'ods', 'csv'].includes(ext)) {
+        throw new Error('Este parece ser um arquivo de pauta Word/Excel. Para importar pautas novas, use o botão “Importar arquivo” na barra superior.');
+      }
+      if (file.size > MAX_BACKUP_BYTES) {
+        throw new Error('O arquivo excede o tamanho máximo esperado para um backup de pauta (5 MB).');
+      }
+
+      const text = await file.text();
+      let parsed;
+      try { parsed = JSON.parse(text); } catch {
+        throw new Error('O arquivo selecionado não é um JSON válido.');
+      }
+      const restored = parseBackupPayload(parsed);
+
+      if (state) {
+        const ok = window.confirm(
+          `Substituir a sessão atual (“${state.title}”) pelo backup “${restored.session.title}” (${restored.session.items.length} processos)?\n\nDica: baixe o backup da sessão atual antes, se precisar mantê-la.`
+        );
+        if (!ok) return;
+      }
+
+      closeModal(els.modalBackup, false);
+      sessionStore.restoreFromBackup(restored);
+      toast('Backup restaurado com sucesso.');
+    } catch (err) {
+      console.error(err);
+      els.backupError.textContent = err.message || 'Não foi possível restaurar o backup.';
+      els.backupError.hidden = false;
+    }
+  }
+
+  /* ---------- Inclusão Manual de Processo ---------- */
+  function partyRowHTML(mod = 'V') {
+    const isV = mod !== 'P';
+    return `
+      <div class="party-row" data-party-row>
+        <div class="mod-picker" role="group" aria-label="Modalidade da sustentação">
+          <button type="button" class="mod-picker__btn" data-mod="V" aria-pressed="${isV}" title="Virtual">V</button>
+          <button type="button" class="mod-picker__btn" data-mod="P" aria-pressed="${!isV}" title="Presencial">P</button>
+        </div>
+        <input type="text" class="form-input party-row__adv" placeholder="Nome do advogado *" aria-label="Nome do advogado" autocomplete="off">
+        <input type="text" class="form-input party-row__parte" placeholder="Parte (opcional)" aria-label="Parte ou condição" autocomplete="off">
+        <button type="button" class="party-row__remove" title="Remover sustentação" aria-label="Remover sustentação">&times;</button>
+      </div>`;
+  }
+
+  function syncPartyRemoveButtons() {
+    const rows = els.addPartiesList.querySelectorAll('[data-party-row]');
+    rows.forEach(row => {
+      row.querySelector('.party-row__remove').disabled = rows.length <= 1;
+    });
+  }
+
+  function openAddProcessModal() {
+    if (!state) return;
+    els.addProcessError.hidden = true;
+    els.addProcessError.textContent = '';
+
+    els.addOrdem.value = nextOrdem(state.items);
+    els.addPauta.value = '';
+    els.addProcesso.value = '';
+    els.addRelator.value = '';
+
+    const relatores = Array.from(new Set(state.items.map(it => it.relator).filter(Boolean)));
+    els.relatoresList.innerHTML = relatores.map(r => `<option value="${esc(r)}"></option>`).join('');
+
+    els.addPartiesList.innerHTML = partyRowHTML('V');
+    syncPartyRemoveButtons();
+    openModal(els.modalAddProcess, els.addProcesso);
+  }
+
+  function submitManualProcess(e) {
+    e.preventDefault();
+    if (!state) return;
+
+    const rows = Array.from(els.addPartiesList.querySelectorAll('[data-party-row]'));
+    const draft = {
+      ordem: els.addOrdem.value,
+      pauta: els.addPauta.value,
+      relator: els.addRelator.value,
+      processo: els.addProcesso.value,
+      partes: rows.map(row => ({
+        modalidade: row.querySelector('.mod-picker__btn[aria-pressed="true"]')?.dataset.mod || 'V',
+        advogado: row.querySelector('.party-row__adv').value,
+        parte: row.querySelector('.party-row__parte').value
+      }))
+    };
+
+    const result = validateManualItem(draft, state.items);
+    if (!result.ok) {
+      els.addProcessError.textContent = result.error;
+      els.addProcessError.hidden = false;
+      if (result.field === 'ordem') els.addOrdem.focus();
+      else if (result.field === 'processo') els.addProcesso.focus();
+      else if (result.field === 'advogado') rows[result.rowIndex || 0]?.querySelector('.party-row__adv')?.focus();
+      return;
+    }
+
+    if (result.duplicateProcesso) {
+      const ok = window.confirm(`O processo ${result.item.processo} já aparece nesta pauta. Deseja adicioná-lo novamente?`);
+      if (!ok) return;
+    }
+
+    const newCard = sessionStore.addManualItem(result.item);
+    closeModal(els.modalAddProcess, false);
+
+    if (newCard) {
+      newCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      newCard.querySelector('[data-field="desfecho"]')?.focus({ preventScroll: true });
+    }
+    toast(`Processo ${result.item.ordem} adicionado ao final da pauta.`);
+  }
+
   /* ---------- Limpar ---------- */
   function resetSession() {
     if (!state) return;
     const ok = window.confirm('Apagar a sessão atual deste navegador?\n\nDica: exporte para Excel antes, se quiser guardar o que foi preenchido.');
     if (!ok) return;
+    closeModal(activeModal, false);
     state = null;
     pending = null;
     try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignora */ }
@@ -848,7 +1352,63 @@
     if (act === 'back') { pending = null; els.panel.hidden = true; renderEditor(); }
   });
 
+  const pickBackupFile = () => { els.backupInput.value = ''; els.backupInput.click(); };
+
+  els.btnBackup.addEventListener('click', openBackupModal);
+  els.btnDownloadBackup.addEventListener('click', downloadBackup);
+  els.backupInput.addEventListener('change', () => handleBackupFile(els.backupInput.files[0]));
+
+  els.backupDropzone.addEventListener('click', pickBackupFile);
+  els.backupDropzone.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickBackupFile(); }
+  });
+  ['dragenter', 'dragover'].forEach(t => els.backupDropzone.addEventListener(t, e => {
+    e.preventDefault(); els.backupDropzone.classList.add('is-over');
+  }));
+  ['dragleave', 'drop'].forEach(t => els.backupDropzone.addEventListener(t, () => {
+    els.backupDropzone.classList.remove('is-over');
+  }));
+  els.backupDropzone.addEventListener('drop', e => {
+    e.preventDefault(); handleBackupFile(e.dataTransfer.files[0]);
+  });
+
+  els.btnAddProcess.addEventListener('click', openAddProcessModal);
+  els.addProcessForm.addEventListener('submit', submitManualProcess);
+
+  els.btnAddPartyRow.addEventListener('click', () => {
+    els.addPartiesList.insertAdjacentHTML('beforeend', partyRowHTML('V'));
+    syncPartyRemoveButtons();
+    els.addPartiesList.lastElementChild.querySelector('.party-row__adv')?.focus();
+  });
+
+  els.addPartiesList.addEventListener('click', e => {
+    const modBtn = e.target.closest('.mod-picker__btn');
+    if (modBtn) {
+      const group = modBtn.closest('.mod-picker');
+      group.querySelectorAll('.mod-picker__btn').forEach(b => {
+        b.setAttribute('aria-pressed', String(b === modBtn));
+      });
+      return;
+    }
+    const rmBtn = e.target.closest('.party-row__remove');
+    if (rmBtn && !rmBtn.disabled) {
+      rmBtn.closest('[data-party-row]').remove();
+      syncPartyRemoveButtons();
+    }
+  });
+
   document.addEventListener('keydown', e => {
+    if (activeModal) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal(activeModal);
+        return;
+      }
+      if (e.key === 'Tab') {
+        trapModalTab(e);
+        return;
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (state) { saveNow(); toast('Salvo.'); }
