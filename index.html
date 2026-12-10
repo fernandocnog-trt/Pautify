@@ -11,7 +11,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="image/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="image/android-chrome-192x192.png">
   <meta name="theme-color" content="#1f6feb">
-  <link rel="stylesheet" href="styles.css?v=1.3">
+  <link rel="stylesheet" href="styles.css?v=1.4">
 </head>
 <body>
 
@@ -218,8 +218,45 @@
     </div>
   </div>
 
+  <!-- ===== Modal: Verificação Preventiva de Pendências ===== -->
+  <div class="modal-backdrop" id="modalPendingCheck" role="alertdialog" aria-modal="true" aria-labelledby="modalPendingTitle" aria-describedby="modalPendingDesc" hidden>
+    <div class="modal modal--wide" tabindex="-1">
+      <div class="modal__head">
+        <div class="modal__head-lead">
+          <div class="modal__warn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+          </div>
+          <div>
+            <h2 class="modal__title" id="modalPendingTitle">Existem campos em branco na pauta</h2>
+            <p class="modal__sub" id="modalPendingDesc">Deseja continuar mesmo assim?</p>
+          </div>
+        </div>
+        <button type="button" class="icon-btn modal__close" data-close-modal aria-label="Fechar janela">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <!-- Barra de ações fixa no topo: visível sem necessidade de rolar a lista -->
+      <div class="modal__actions-top">
+        <button type="button" class="btn btn--primary" id="btnPendingConfirm">Continuar mesmo assim</button>
+        <button type="button" class="btn btn--outline-accent" id="btnPendingExportTxt">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M12 11v6"/><path d="m9 14 3 3 3-3"/></svg>
+          Conferir pendências (.txt)
+        </button>
+        <button type="button" class="btn modal__actions-cancel" id="btnPendingCancel" data-close-modal>Cancelar</button>
+      </div>
+
+      <div class="modal__body pending-body">
+        <!-- Mantida sem `hidden` para garantir anúncio confiável em leitores de tela -->
+        <div class="pending-notice" id="pendingNotice" role="status" aria-live="polite"></div>
+        <div class="pending-summary" id="pendingSummary"></div>
+        <ul class="pending-list" id="pendingList" aria-label="Lista de pautas com campos pendentes"></ul>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="app.js?v=1.2" defer></script>
+  <script src="app.js?v=1.3" defer></script>
 </body>
 </html>

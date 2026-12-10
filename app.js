@@ -12,11 +12,15 @@
   const GUIDE_KEY = 'pautaSessao.guia.v1';
   const GUIDE_CLASSES = ['is-guide-active', 'is-guide-next', 'is-guide-upcoming'];
   const DEFAULT_OBS = 'Sem divergência lançada até às 15h00.';
+  const OBS_PLACEHOLDER = 'Registre aqui eventuais divergências de outros vogais ou clique em “Usar padrão”…';
   const LIBS = {
     xlsx: 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
     mammoth: 'https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js'
   };
-  const EXPORT_HEADERS = ['ORDEM', 'PAUTA', 'RELATOR', 'PROCESSO', 'ADVOGADO', 'MODALIDADE', 'PARTE', 'DECISÃO E OBSERVAÇÕES', 'OBS.'];
+  const EXPORT_HEADERS = [
+    'ORDEM', 'PAUTA', 'RELATOR', 'PROCESSO', 'ADVOGADO',
+    'MODALIDADE', 'PARTE', 'DECISÃO', 'OBSERVAÇÕES SOBRE DIVERGÊNCIAS'
+  ];
   const MOD_NAMES = { V: 'Virtual', P: 'Presencial' };
   const COLUMN_NAMES = { ordem: 'Ordem', pauta: 'Pauta', relator: 'Relator', processo: 'Processo', advogado: 'Advogado', modalidade: 'Modalidade', parte: 'Parte' };
   const MAX_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -339,10 +343,92 @@
     };
   }
 
+  /* Pluralização elegante para textos formais da interface e do relatório */
+  function plural(n, singular, pluralForm) {
+    return `${n} ${n === 1 ? singular : pluralForm}`;
+  }
+
+  /* Fonte única de verdade: um processo está completo quando ambos os campos estão preenchidos */
+  function isItemComplete(it) {
+    return Boolean(String(it?.desfecho ?? '').trim() && String(it?.obs ?? '').trim());
+  }
+
+  function countCompleted(items) {
+    return (items || []).reduce((acc, it) => acc + (isItemComplete(it) ? 1 : 0), 0);
+  }
+
+  /* Audita a pauta em O(n) e identifica Decisão e/ou Observações sobre divergências em branco */
+  function collectPendingItems(items) {
+    const out = [];
+    (items || []).forEach((it, idx) => {
+      const missingDesfecho = !String(it?.desfecho ?? '').trim();
+      const missingObs = !String(it?.obs ?? '').trim();
+      if (!missingDesfecho && !missingObs) return;
+
+      const status = (missingDesfecho && missingObs)
+        ? 'both'
+        : (missingDesfecho ? 'desfecho' : 'obs');
+
+      const statusLabel = status === 'both'
+        ? 'Decisão e Observações sobre divergências em branco'
+        : status === 'desfecho'
+          ? 'Decisão em branco'
+          : 'Observações sobre divergências em branco';
+
+      out.push({
+        index: idx + 1,
+        id: it.id,
+        ordem: it.ordem || `${idx + 1}º`,
+        pauta: it.pauta || '',
+        processo: it.processo || '—',
+        relator: it.relator || '',
+        missingDesfecho,
+        missingObs,
+        status,
+        statusLabel
+      });
+    });
+    return out;
+  }
+
+  /* Gera conteúdo de relatório .txt (CRLF) para conferência de pendências */
+  function formatPendingReportTxt(session, pendings, generatedAt = new Date()) {
+    const dt = generatedAt.toLocaleString('pt-BR');
+    const total = (session?.items || []).length;
+    const bothCount = pendings.filter(p => p.status === 'both').length;
+    const decCount = pendings.filter(p => p.status === 'desfecho').length;
+    const obsCount = pendings.filter(p => p.status === 'obs').length;
+
+    const lines = [
+      'RELATÓRIO DE PENDÊNCIAS DA PAUTA',
+      '============================================================',
+      `Sessão: ${session?.title || 'Sessão'}`,
+      `Gerado em: ${dt}`,
+      `Resumo: ${plural(pendings.length, 'processo pendente', 'processos pendentes')} de ${total}`,
+      `  - Ambos os campos em branco: ${bothCount}`,
+      `  - Apenas Decisão em branco: ${decCount}`,
+      `  - Apenas Observações sobre divergências em branco: ${obsCount}`,
+      '============================================================',
+      ''
+    ];
+
+    pendings.forEach((p, i) => {
+      const pautaTxt = p.pauta ? `Pauta ${p.pauta}` : 'Pauta não informada';
+      lines.push(`${i + 1}. ${pautaTxt} | Ordem: ${p.ordem}`);
+      lines.push(`   Processo: ${p.processo}`);
+      if (p.relator) lines.push(`   Relator(a): ${p.relator}`);
+      lines.push(`   Pendência: ${p.statusLabel}`);
+      lines.push('');
+    });
+
+    return lines.join('\r\n');
+  }
+
   const api = {
     norm, headerKey, findHeader, fmtOrdem, fmtPauta, pairUp, normMod, splitMods,
     assignMods, partyDensity, migrate, rowsToSession, mergePrevious,
-    nextOrdem, nextModality, validateManualItem, createBackupPayload, parseBackupPayload
+    nextOrdem, nextModality, validateManualItem, createBackupPayload, parseBackupPayload,
+    plural, isItemComplete, countCompleted, collectPendingItems, formatPendingReportTxt
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof document === 'undefined') return; // execução em Node (testes)
@@ -440,6 +526,7 @@
   let guideFields = [];   // cache ordenado dos textareas da sessão renderizada
   let guideMarked = [];   // até 3 nós estilizados atualmente (limpeza O(1))
   let guideRafId = null;  // controle de cancelamento do rAF pendente em focusout
+  let pendingCheckContext = null; // { actionKey, pendings, origin, confirmed, reportDownloaded }
 
   const els = {
     fileInput: $('#fileInput'),
@@ -476,7 +563,16 @@
     relatoresList: $('#relatoresList'),
     addPartiesList: $('#addPartiesList'),
     btnAddPartyRow: $('#btnAddPartyRow'),
-    addProcessError: $('#addProcessError')
+    addProcessError: $('#addProcessError'),
+    modalPendingCheck: $('#modalPendingCheck'),
+    pendingTitle: $('#modalPendingTitle'),
+    pendingDesc: $('#modalPendingDesc'),
+    btnPendingConfirm: $('#btnPendingConfirm'),
+    btnPendingExportTxt: $('#btnPendingExportTxt'),
+    btnPendingCancel: $('#btnPendingCancel'),
+    pendingNotice: $('#pendingNotice'),
+    pendingSummary: $('#pendingSummary'),
+    pendingList: $('#pendingList')
   };
 
   const BG_LANDMARKS = [
@@ -489,11 +585,23 @@
     return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   }
 
+  /* Centraliza download de Blobs e liberação segura de ObjectURL */
+  function downloadBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
   function progressHTML() {
     if (!state) return '';
     const total = state.items.length;
-    const done = state.items.filter(it => it.desfecho.trim()).length;
-    return `<span class="progress${done === total ? ' is-done' : ''}" title="Processos com desfecho preenchido">${done}/${total}</span>`;
+    const done = countCompleted(state.items);
+    return `<span class="progress${total > 0 && done === total ? ' is-done' : ''}" title="Processos completos (Decisão e Observações sobre divergências preenchidas)">${done}/${total}</span>`;
   }
 
   function setStatus(kind, text) {
@@ -584,7 +692,7 @@
 
     const chips = Object.keys(COLUMN_NAMES).map(k =>
       `<span class="chip${session.columns.includes(k) ? '' : ' chip--off'}">${COLUMN_NAMES[k]}</span>`).join('')
-      + '<span class="chip chip--new">+ Decisão e observações</span>';
+      + '<span class="chip chip--new">+ Decisão</span><span class="chip chip--new">+ Observações sobre divergências</span>';
 
     const notes = [];
     if (kept) notes.push(`<ul class="notes notes--info"><li>${kept} decisão(ões) já preenchida(s) desta sessão foram preservadas.</li></ul>`);
@@ -696,6 +804,8 @@
       ? `<button type="button" class="label-toggle" data-relator="${esc(it.relator)}" title="Clique para alternar Relator / Relatora">${relatorLabel(it.relator)}:</button>${esc(it.relator)}`
       : '<b>RELATOR:</b>—';
 
+    const obsEmpty = !String(it.obs ?? '').trim();
+
     return `
     <section class="card${it.manual ? ' card--manual' : ''}" data-id="${esc(it.id)}">
       <div class="card__top">
@@ -713,16 +823,18 @@
           </ul>
         </div>
       </div>
-      <h3 class="bar bar--full">DECISÃO E OBSERVAÇÕES</h3>
+      <h3 class="bar bar--full">DECISÃO</h3>
       <div class="card__decision">
         <textarea class="field field--desfecho" data-field="desfecho" rows="2" placeholder="Digite a decisão…" aria-label="Decisão do processo ${esc(it.processo)}">${esc(it.desfecho)}</textarea>
         <div class="print-text print-text--desfecho" data-mirror="desfecho">${esc(it.desfecho)}</div>
-        <div class="obs-line${it.obs ? '' : ' is-empty'}">
-          <b>OBS.:</b>
-          <textarea class="field field--obs" data-field="obs" rows="1" placeholder="${esc(DEFAULT_OBS)}" aria-label="Observação do processo ${esc(it.processo)}">${esc(it.obs)}</textarea>
-          <span class="print-text" data-mirror="obs">${esc(it.obs)}</span>
-          <button type="button" class="obs-default" title="Preencher com: ${esc(DEFAULT_OBS)}"${it.obs ? ' hidden' : ''}>Usar padrão</button>
+      </div>
+      <h3 class="bar bar--full">OBSERVAÇÕES SOBRE DIVERGÊNCIAS</h3>
+      <div class="card__obs${obsEmpty ? ' is-empty' : ''}">
+        <div class="obs-control">
+          <textarea class="field field--obs" data-field="obs" rows="1" placeholder="${esc(OBS_PLACEHOLDER)}" aria-label="Observações sobre divergências do processo ${esc(it.processo)}">${esc(it.obs)}</textarea>
+          <button type="button" class="obs-default" title="Preencher com: ${esc(DEFAULT_OBS)}"${obsEmpty ? '' : ' hidden'}>Usar padrão</button>
         </div>
+        <div class="print-text print-text--obs" data-mirror="obs">${esc(it.obs)}</div>
       </div>
     </section>`;
   }
@@ -753,26 +865,32 @@
     els.guideToggle.setAttribute('aria-pressed', String(guideEnabled));
   }
 
-  /* Retomada híbrida para sessões salvas:
-     - Havendo Decisão vazia antes do último campo preenchido (inversão de pauta / lacuna),
-       retoma nessa primeira Decisão pendente;
-     - Em preenchimento linear (mesmo pulando OBS. opcionais), retoma após o último preenchido. */
+  /* Retomada híbrida em 4 níveis:
+     1. Nada preenchido → campo 0;
+     2. Lacuna de Decisão antes do último preenchido → primeira Decisão vazia;
+     3. Preenchimento em curso (ex.: decisões antes das 15h00) → avança após o último preenchido;
+     4. Chegou ao fim da pauta com Observações pendentes atrás → volta para a 1ª pendência restante. */
   function computeInitialCursor(fields) {
     let firstEmptyDesfecho = -1;
+    let firstEmptyAny = -1;
     let lastFilled = -1;
     for (let i = 0; i < fields.length; i++) {
       const el = fields[i];
       const filled = el.value.trim().length > 0;
-      if (filled) lastFilled = i;
-      if (!filled && firstEmptyDesfecho === -1 && el.dataset.field === 'desfecho') {
-        firstEmptyDesfecho = i;
+      if (filled) {
+        lastFilled = i;
+      } else {
+        if (firstEmptyAny === -1) firstEmptyAny = i;
+        if (firstEmptyDesfecho === -1 && el.dataset.field === 'desfecho') {
+          firstEmptyDesfecho = i;
+        }
       }
     }
     if (lastFilled === -1) return 0;
-    if (firstEmptyDesfecho !== -1 && firstEmptyDesfecho < lastFilled) {
-      return firstEmptyDesfecho;
-    }
-    return lastFilled + 1;
+    if (firstEmptyDesfecho !== -1 && firstEmptyDesfecho < lastFilled) return firstEmptyDesfecho;
+    if (lastFilled + 1 < fields.length) return lastFilled + 1;
+    if (firstEmptyAny !== -1) return firstEmptyAny;
+    return fields.length;
   }
 
   function getFocusedGuideField() {
@@ -859,9 +977,12 @@
     autosize(e.target);
     if (field === 'obs') {
       const empty = !e.target.value.trim();
-      const line = e.target.closest('.obs-line');
-      line.classList.toggle('is-empty', empty);
-      line.querySelector('.obs-default').hidden = !empty;
+      const box = e.target.closest('.card__obs');
+      if (box) {
+        box.classList.toggle('is-empty', empty);
+        const defaultBtn = box.querySelector('.obs-default');
+        if (defaultBtn) defaultBtn.hidden = !empty;
+      }
     }
     scheduleSave();
   });
@@ -869,10 +990,12 @@
   els.cards.addEventListener('click', e => {
     const fill = e.target.closest('.obs-default');
     if (fill) {
-      const ta = fill.closest('.obs-line').querySelector('[data-field="obs"]');
-      ta.value = DEFAULT_OBS;
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      ta.focus();
+      const ta = fill.closest('.card__obs')?.querySelector('[data-field="obs"]');
+      if (ta) {
+        ta.value = DEFAULT_OBS;
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.focus();
+      }
       return;
     }
 
@@ -1121,8 +1244,10 @@
 
   function openModal(modalEl, focusTarget) {
     if (!modalEl) return;
+    // Em transições Modal A → Modal B, preserva o foco original da página base (visível)
+    const preservedFocus = activeModal ? lastFocusBeforeModal : document.activeElement;
     if (activeModal && activeModal !== modalEl) closeModal(activeModal, false);
-    lastFocusBeforeModal = document.activeElement;
+    lastFocusBeforeModal = preservedFocus;
     activeModal = modalEl;
     modalEl.hidden = false;
     document.body.classList.add('has-modal');
@@ -1136,8 +1261,24 @@
 
   function closeModal(modalEl = activeModal, restoreFocus = true) {
     if (!modalEl || modalEl.hidden) return;
+
+    const pendingCtx = (modalEl === els.modalPendingCheck) ? pendingCheckContext : null;
+    if (modalEl === els.modalPendingCheck) pendingCheckContext = null;
+
     modalEl.hidden = true;
     if (activeModal === modalEl) activeModal = null;
+
+    // Se cancelou direto a partir do modal de Backup (sem baixar o TXT), retorna ao modal de Backup
+    const shouldReturnToBackup = Boolean(
+      restoreFocus && pendingCtx && !pendingCtx.confirmed && pendingCtx.origin === 'backup' && !pendingCtx.reportDownloaded
+    );
+    if (shouldReturnToBackup) {
+      const savedBaseFocus = lastFocusBeforeModal;
+      openBackupModal();
+      lastFocusBeforeModal = savedBaseFocus;
+      return;
+    }
+
     if (!activeModal) {
       document.body.classList.remove('has-modal');
       setBackgroundInert(false);
@@ -1148,7 +1289,7 @@
     lastFocusBeforeModal = null;
   }
 
-  [els.modalBackup, els.modalAddProcess].forEach(modal => {
+  [els.modalBackup, els.modalAddProcess, els.modalPendingCheck].forEach(modal => {
     if (!modal) return;
     modal.addEventListener('click', e => {
       if (e.target === modal || e.target.closest('[data-close-modal]')) closeModal(modal);
@@ -1162,8 +1303,9 @@
 
     if (state) {
       const total = state.items.length;
-      const done = state.items.filter(it => it.desfecho.trim()).length;
-      els.backupSummary.innerHTML = `<strong>${esc(state.title)}</strong><br>${total} processo(s) · ${done}/${total} desfecho(s) preenchido(s)`;
+      const done = countCompleted(state.items);
+      els.backupSummary.innerHTML =
+        `<strong>${esc(state.title)}</strong><br>${plural(total, 'processo', 'processos')} · ${done}/${total} completo(s)`;
       els.btnDownloadBackup.disabled = false;
     } else {
       els.backupSummary.textContent = 'Nenhuma sessão aberta neste navegador. Você pode restaurar um backup abaixo.';
@@ -1177,17 +1319,9 @@
     if (!state) return;
     saveNow();
     const payload = createBackupPayload(state, relatorLabels, guideEnabled);
-    const json = JSON.stringify(payload, null, 2);
-    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
     const stamp = new Date().toISOString().slice(0, 10);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `backup_${slug(state.title)}_${stamp}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    downloadBlob(blob, `backup_${slug(state.title)}_${stamp}.json`);
     toast('Backup (.json) baixado com sucesso.');
   }
 
@@ -1310,6 +1444,123 @@
     toast(`Processo ${result.item.ordem} adicionado ao final da pauta.`);
   }
 
+  /* ---------- Verificação Preventiva de Pendências ---------- */
+  const GUARDED_ACTIONS = {
+    print: {
+      origin: 'toolbar',
+      title: 'Existem campos em branco na pauta',
+      desc: n => `${plural(n, 'pauta ainda está', 'pautas ainda estão')} com campos em branco antes de imprimir. Deseja continuar mesmo assim?`,
+      confirmLabel: 'Continuar e imprimir',
+      run: () => printSheet()
+    },
+    export: {
+      origin: 'toolbar',
+      title: 'Existem campos em branco na pauta',
+      desc: n => `${plural(n, 'pauta ainda está', 'pautas ainda estão')} com campos em branco antes de exportar para Excel. Deseja continuar mesmo assim?`,
+      confirmLabel: 'Continuar e exportar',
+      run: () => exportExcel()
+    },
+    backup: {
+      origin: 'backup',
+      title: 'Salvar backup com campos ainda em branco?',
+      desc: n => `O backup salvará todo o andamento atual. Ainda há ${plural(n, 'pauta', 'pautas')} com campos em aberto — deseja baixar o backup agora?`,
+      confirmLabel: 'Continuar e baixar backup',
+      run: () => downloadBackup()
+    }
+  };
+
+  function renderPendingCheckModal(actionKey, pendings) {
+    const cfg = GUARDED_ACTIONS[actionKey];
+    const total = state.items.length;
+    const bothCount = pendings.filter(p => p.status === 'both').length;
+    const decOnlyCount = pendings.filter(p => p.status === 'desfecho').length;
+    const obsOnlyCount = pendings.filter(p => p.status === 'obs').length;
+
+    els.pendingTitle.textContent = cfg.title;
+    els.pendingDesc.textContent = cfg.desc(pendings.length);
+    els.btnPendingConfirm.textContent = cfg.confirmLabel;
+    els.btnPendingCancel.textContent = 'Cancelar';
+    els.pendingNotice.textContent = '';
+
+    els.pendingSummary.innerHTML = `
+      <span class="pending-stat">${plural(pendings.length, 'pauta pendente', 'pautas pendentes')} de ${total}</span>
+      ${bothCount ? `<span class="pending-stat pending-stat--warn">${bothCount} sem ambos os campos</span>` : ''}
+      ${decOnlyCount ? `<span class="pending-stat pending-stat--warn">${decOnlyCount} só sem Decisão</span>` : ''}
+      ${obsOnlyCount ? `<span class="pending-stat pending-stat--warn">${obsOnlyCount} só sem Observações</span>` : ''}
+    `;
+
+    els.pendingList.innerHTML = pendings.map(p => {
+      const pautaLabel = p.pauta ? `Pauta ${esc(p.pauta)}` : 'Sem nº de pauta';
+      const badgeCls = p.status === 'both'
+        ? 'pending-badge--both'
+        : p.status === 'desfecho'
+          ? 'pending-badge--dec'
+          : 'pending-badge--obs';
+
+      return `
+        <li class="pending-item">
+          <div class="pending-item__info">
+            <div class="pending-item__head">
+              <span class="pending-item__pauta">${pautaLabel}</span>
+              <span>Ordem ${esc(p.ordem)}</span>
+            </div>
+            <p class="pending-item__proc">Processo: ${esc(p.processo)}</p>
+          </div>
+          <div class="pending-item__tags">
+            <span class="pending-badge ${badgeCls}">${esc(p.statusLabel)}</span>
+          </div>
+        </li>`;
+    }).join('');
+  }
+
+  function runWithPendingCheck(actionKey) {
+    if (!state) return;
+    const cfg = GUARDED_ACTIONS[actionKey];
+    if (!cfg) return;
+
+    const pendings = collectPendingItems(state.items);
+    if (!pendings.length) {
+      cfg.run();
+      return;
+    }
+
+    pendingCheckContext = {
+      actionKey,
+      pendings,
+      origin: cfg.origin,
+      confirmed: false,
+      reportDownloaded: false
+    };
+    renderPendingCheckModal(actionKey, pendings);
+    // Foco inicial seguro em Cancelar (WAI-ARIA APG): protege contra Enter acidental após Ctrl+P
+    openModal(els.modalPendingCheck, els.btnPendingCancel);
+  }
+
+  function confirmPendingAction() {
+    if (!pendingCheckContext) return;
+    const cfg = GUARDED_ACTIONS[pendingCheckContext.actionKey];
+    pendingCheckContext.confirmed = true;
+    closeModal(els.modalPendingCheck, true); // restaura foco ao elemento base visível antes da ação
+    if (cfg) cfg.run(); // executa sincronamente para manter transient user activation
+  }
+
+  function downloadPendingReportTxt() {
+    if (!state || !pendingCheckContext) return;
+    const content = formatPendingReportTxt(state, pendingCheckContext.pendings);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const fileName = `pendencias_${slug(state.title)}_${stamp}.txt`;
+
+    // BOM UTF-8 (\uFEFF) + CRLF garante acentuação correta no Bloco de Notas do Windows
+    const blob = new Blob(['\uFEFF' + content], { type: 'text/plain;charset=utf-8' });
+    downloadBlob(blob, fileName);
+
+    pendingCheckContext.reportDownloaded = true;
+    els.btnPendingCancel.textContent = 'Voltar à pauta';
+    els.pendingNotice.textContent =
+      `Lista de pendências baixada (${fileName}). Consulte o arquivo para localizar e preencher os campos em branco.`;
+    toast('Lista de pendências (.txt) baixada. Verifique o arquivo para completar a pauta.');
+  }
+
   /* ---------- Limpar ---------- */
   function resetSession() {
     if (!state) return;
@@ -1332,8 +1583,8 @@
   const pickFile = () => { els.fileInput.value = ''; els.fileInput.click(); };
 
   els.btnImport.addEventListener('click', pickFile);
-  els.btnPrint.addEventListener('click', printSheet);
-  els.btnExport.addEventListener('click', exportExcel);
+  els.btnPrint.addEventListener('click', () => runWithPendingCheck('print'));
+  els.btnExport.addEventListener('click', () => runWithPendingCheck('export'));
   els.btnReset.addEventListener('click', resetSession);
   els.fileInput.addEventListener('change', () => handleFile(els.fileInput.files[0]));
 
@@ -1355,7 +1606,9 @@
   const pickBackupFile = () => { els.backupInput.value = ''; els.backupInput.click(); };
 
   els.btnBackup.addEventListener('click', openBackupModal);
-  els.btnDownloadBackup.addEventListener('click', downloadBackup);
+  els.btnDownloadBackup.addEventListener('click', () => runWithPendingCheck('backup'));
+  els.btnPendingConfirm.addEventListener('click', confirmPendingAction);
+  els.btnPendingExportTxt.addEventListener('click', downloadPendingReportTxt);
   els.backupInput.addEventListener('change', () => handleBackupFile(els.backupInput.files[0]));
 
   els.backupDropzone.addEventListener('click', pickBackupFile);
@@ -1412,6 +1665,12 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (state) { saveNow(); toast('Salvo.'); }
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'p') {
+      if (state && !els.stageEditor.hidden && !activeModal) {
+        e.preventDefault();
+        runWithPendingCheck('print');
+      }
     }
   });
 
